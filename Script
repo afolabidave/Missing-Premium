@@ -1,0 +1,2074 @@
+// Missing Premiums – Refactor vFINAL (Node 12 compliant)
+// -----------------------------------------------------------------------------
+// Author: Missing Premiums GPT · Last updated: 2025‑10‑31
+// Entire script rewritten to include:
+//   • Correct Plan‑to‑Group lookup via `Record ID (from Link to Group Data)`.
+//   • 5‑phase architecture (A→E) covering strategy detection, ratio fills,
+//     validation, and write‑back — fully self‑contained.
+// -----------------------------------------------------------------------------
+
+/****************************
+ * CONFIG & CONSTANTS
+ *****************************/
+const CONFIG = {
+  FIELDS: {
+    // Tables
+    AUTOMATIONS_TABLE: "Intake - Automations",
+    PLAN_TABLE: "Intake - Plan Data",
+
+    // Links / look‑ups
+    LINK_TO_GROUP: "Intake - Group Data", // on Automations
+    GROUP_RECORD_ID: "Record ID (from Link to Group Data)", // lookup text on Plan
+
+    // Core plan identifiers
+    PLAN_ID: "Plan_ID (generated)",
+    PLAN_NAME_FORMULA: "Plan Name (Formula)",
+    BENEFIT: "Benefit",
+
+    // Frequencies (look‑ups from Group Data)
+    BG_FREQ_LOOKUP: "BG Deduction Frequency (from Link to Group Data)",
+    DEDUCTION_FREQ: "Deduction Frequency (from Link to Group Data)",
+
+    // Strategy write‑back (first plan per benefit)
+    STRAT_TYPE: "Contribution Strategy Script",
+    STRAT_FLAT: "Flat Amount",
+    STRAT_EE_PCT: "EE",
+    STRAT_DEP_PCT: "Dep",
+    STRAT_BASE_FLAG: "Is Base Plan?",
+
+    // Rating structure (composite vs age-banded)
+    RATING_STRUCTURE: "Rating Structure",
+
+    // Workflow status fields (on Automations table)
+    WORKFLOW_STATUS: "Missing Premiums Status",
+    WORKFLOW_NOTES: "Missing Premiums Notes",
+  },
+
+  // Processing constants
+  TIERS: ["EE", "ES", "EC", "EF"],
+  DEP_TIERS: ["ES", "EC", "EF"],
+  BENEFIT_TYPES: ["Medical", "Dental", "Vision"],
+
+  BATCH_SIZE: 50,
+  TOLERANCE: 2.0, // ≈ $2.00 tolerance for Total ≈ EE+ER
+
+  // Performance and debugging (Phase 4)
+  MAX_SOLVE_ITERATIONS: 5, // Prevent infinite loops in Phase C
+  ENABLE_DEBUG_LOGGING: false, // Toggle detailed debug logs
+  PERCENTAGE_VARIANCE_THRESHOLD: 0.01, // 1% variance allowed for ER% matching
+};
+
+const STRATEGY_LABELS = {
+  "Flat $": "Flat Amount",
+  "Employer Percentage": "Employer Percentage",
+  Custom: "Custom",
+  "Not Detected": "Not Detected",
+};
+
+const STRATEGY_FIELD_CANDIDATES = {
+  STRAT_TYPE: [
+    "Contribution Strategy Script",
+    "Contribution Strategy",
+    "Contribution Strategy Type",
+  ],
+  // STRAT_FLAT: ["Flat Amount", "Strategy – Flat $", "Strategy - Flat $"],
+  // STRAT_EE_PCT: ["EE", "Strategy – EE %", "Strategy - EE %"],
+  // STRAT_DEP_PCT: ["Dep", "Strategy – Dep %", "Strategy - Dep %"],
+  STRAT_FLAT: [
+    "Flat Dollar Amount (Script)",
+    "Strategy – Flat $",
+    "Strategy - Flat $",
+  ],
+  STRAT_EE_PCT: ["EE% (Script)", "Strategy – EE %", "Strategy - EE %"],
+  STRAT_DEP_PCT: ["Dep% (Script)", "Strategy – Dep %", "Strategy - Dep %"],
+  // STRAT_BASE_FLAG: ["Is Base Plan?", "Base / Buy-up"],
+  STRAT_BASE_FLAG: ["Is Base Plan? (Script)", "Base / Buy-up"],
+
+  // Ratios (Plan vs Plan)
+  RATIO_P1_P2: ["Plan 1: Plan 2", "Plan 1 : Plan 2", "Plan 1:Plan 2", "Ratio - Plan 1: Plan 2"],
+  RATIO_P1_P3: ["Plan 1: Plan 3", "Plan 1 : Plan 3", "Plan 1:Plan 3", "Ratio - Plan 1: Plan 3"],
+  RATIO_P1_P4: ["Plan 1: Plan 4", "Plan 1 : Plan 4", "Plan 1:Plan 4", "Ratio - Plan 1: Plan 4"],
+  RATIO_P2_P3: ["Plan 2: Plan 3", "Plan 2 : Plan 3", "Plan 2:Plan 3", "Ratio - Plan 2: Plan 3"],
+  RATIO_P2_P4: ["Plan 2: Plan 4", "Plan 2 : Plan 4", "Plan 2:Plan 4", "Ratio - Plan 2: Plan 4"],
+  RATIO_P3_P4: ["Plan 3: Plan 4", "Plan 3 : Plan 4", "Plan 3:Plan 4", "Ratio - Plan 3: Plan 4"],
+
+  // Ratios (Enrollment Type) - Inverted to Higher:Lower (e.g., ES:EE)
+  RATIO_ES_EE: ["ES: EE", "ES : EE", "ES:EE", "Ratio - ES: EE"],
+  RATIO_EC_EE: ["EC: EE", "EC : EE", "EC:EE", "Ratio - EC: EE"],
+  RATIO_EF_EE: ["EF: EE", "EF : EE", "EF:EE", "Ratio - EF: EE"],
+  RATIO_EC_ES: ["EC: ES", "EC : ES", "EC:ES", "Ratio - EC: ES"],
+  RATIO_EF_ES: ["EF: ES", "EF : ES", "EF:ES", "Ratio - EF: ES"],
+  RATIO_EF_EC: ["EF: EC", "EF : EC", "EF:EC", "Ratio - EF: EC"],
+};
+
+const NON_WRITABLE_FIELD_TYPES = new Set([
+  "formula",
+  "rollup",
+  "lookup",
+  "count",
+  "multipleLookupValues",
+  "createdTime",
+  "lastModifiedTime",
+  "createdBy",
+  "lastModifiedBy",
+]);
+
+/****************************
+ * HELPER FUNCTIONS
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Conditional debug logging helper.
+ * @param {string} message - Debug message.
+ * @param {*} data - Optional data to log.
+ */
+function debugLog(message, data) {
+  if (CONFIG.ENABLE_DEBUG_LOGGING) {
+    if (data !== undefined) {
+      console.log(`[DEBUG] ${message}`, data);
+    } else {
+      console.log(`[DEBUG] ${message}`);
+    }
+  }
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Performance timing utility.
+ * @param {string} label - Timer label.
+ * @returns {Function} Stop function that logs elapsed time.
+ */
+function startTimer(label) {
+  const start = Date.now();
+  return () => {
+    const elapsed = Date.now() - start;
+    debugLog(`⏱️ ${label}: ${elapsed}ms`);
+    return elapsed;
+  };
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Converts payroll frequency labels to a monthly multiplier.
+ * @param {string|number} freq - Raw frequency pulled from Airtable.
+ * @returns {number} Monthly multiplier.
+ */
+function frequencyToMonthly(frequency) {
+  if (frequency == null) return 1;
+
+  // Airtable lookups can return arrays or select objects — normalize to a string/number.
+  let raw = Array.isArray(frequency) ? frequency[0] : frequency;
+  if (raw && typeof raw === "object") raw = raw.name || `${raw}`;
+
+  if (typeof raw === "number") {
+    if (!isFinite(raw) || raw <= 0) return 1;
+    switch (raw) {
+      case 52:
+        return 52 / 12;
+      case 26:
+        return 26 / 12;
+      case 24:
+        return 24 / 12;
+      case 12:
+        return 1;
+      default:
+        return raw / 12;
+    }
+  }
+
+  const freq = String(raw).toLowerCase();
+  switch (freq) {
+    case "weekly":
+      return 52 / 12;
+    case "biweekly":
+      return 26 / 12;
+    case "semi-monthly":
+    case "semi monthly":
+    case "semimonthly":
+      return 24 / 12;
+    case "monthly":
+      return 1;
+  }
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Normalizes Airtable currency/text values to numbers.
+ * @param {number|string|null} v - Value stored on the record.
+ * @returns {number|null} Parsed numeric value or null.
+ */
+function parseDollar(v) {
+  if (v == null) return null;
+  if (typeof v === "number") return v;
+  const n = parseFloat(v.replace(/[^0-9.-]+/g, ""));
+  return isNaN(n) ? null : n;
+}
+
+/**
+ * Treats $0 premiums as missing so they can be recomputed.
+ * @param {number|null} value
+ * @returns {number|null}
+ */
+function normalizePremium(value) {
+  if (value == null) return null;
+  if (typeof value === "number" && !isFinite(value)) return null;
+  return value === 0 ? null : value;
+}
+
+/**
+ * Considers null or zero premiums as missing when deciding to fill/write.
+ * @param {*} value
+ * @returns {boolean}
+ */
+function isMissingPremiumValue(value) {
+  if (value == null) return true;
+  if (typeof value === "number") return value === 0;
+  if (typeof value === "string") {
+    const n = parseFloat(value.replace(/[^0-9.-]+/g, ""));
+    return isFinite(n) && n === 0;
+  }
+  return false;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Resolves Airtable field names for specific tiered columns.
+ * @param {string} kind - Premium/EE_BG/EE_MONTHLY/ER_MONTHLY marker.
+ * @param {string} tier - Tier identifier such as EE or ES.
+ * @returns {string} Field name for the requested tier.
+ */
+function fld(kind, tier) {
+  switch (kind) {
+    case "PREMIUM":
+      return `Premium - ${tier}`;
+    case "EE_BG":
+      return `EE Con (BG) - ${tier}`;
+    case "EE_MONTHLY":
+      return `EE Con (Monthly) - ${tier}`;
+    case "ER_MONTHLY":
+      return `ER Contribution - ${tier}`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Compares two amounts within a tolerance threshold.
+ * @param {number|null} a - First amount.
+ * @param {number|null} b - Second amount.
+ * @param {number} tol - Allowed delta.
+ * @returns {boolean} True when the values are considered equal.
+ */
+function nearlyEqual(a, b, tol) {
+  return a != null && b != null && Math.abs(a - b) <= tol;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Splits an array into evenly sized chunks for batching.
+ * @param {Array} arr - Items to batch.
+ * @param {number} size - Chunk size.
+ * @returns {Array[]} Collection of sub-arrays.
+ */
+function chunk(arr, size) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Rounds currency to two decimals while preserving nulls.
+ * @param {number|null} value - Monetary amount.
+ * @returns {number|null} Rounded amount.
+ */
+function formatCurrency(value) {
+  if (value == null) return value;
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Finds the first matching field name from a preferred list.
+ * @param {Object} table - Airtable table metadata.
+ * @param {string[]} candidates - Preferred names ordered by priority.
+ * @returns {string|null} The matched field name or null.
+ */
+function resolveFieldName(table, candidates) {
+  const available = (table.fields || []).map((f) => f.name);
+  for (const name of candidates) {
+    if (available.includes(name)) return name;
+  }
+  return null;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Returns the first writable Airtable field for the provided candidates.
+ * @param {Object} table - Airtable table metadata.
+ * @param {string[]} candidates - Candidate field names.
+ * @returns {Object|null} Field metadata or null if none writable.
+ */
+function resolveWritableField(table, candidates) {
+  const fields = table.fields || [];
+  for (const name of candidates) {
+    const field = fields.find((f) => f.name === name);
+    if (field && !NON_WRITABLE_FIELD_TYPES.has(field.type)) return field;
+  }
+  return null;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Normalizes values to formats Airtable will accept for updates.
+ * @param {Object} field - Field metadata from Airtable.
+ * @param {*} value - Intended value to write.
+ * @returns {*|undefined} Normalized value or undefined when invalid.
+ */
+function prepareFieldValue(field, value) {
+  if (!field || value == null) return undefined;
+  switch (field.type) {
+    case "singleSelect": {
+      const choices = (field.options && field.options.choices) || [];
+      const match = choices.find((choice) => choice.name === value);
+      if (!match) {
+        console.log(
+          `Phase E ⚠︎ Skipping value "${value}" for single select ${field.name}`
+        );
+        return undefined;
+      }
+      return { name: match.name };
+    }
+    case "checkbox": {
+      if (typeof value === "boolean") return value;
+      if (typeof value === "string") {
+        const lower = value.toLowerCase();
+        if (lower === "yes" || lower === "true") return true;
+        if (lower === "no" || lower === "false") return false;
+      }
+      return Boolean(value);
+    }
+    case "currency":
+    case "number":
+    case "percent":
+    case "rating": {
+      if (typeof value === "number" && isFinite(value)) return value;
+      const parsed =
+        typeof value === "string"
+          ? parseFloat(value.replace(/[, $]/g, ""))
+          : Number(value);
+      if (!isFinite(parsed)) {
+        console.log(
+          `Phase E ⚠︎ Unable to parse numeric value "${value}" for ${field.name}`
+        );
+        return undefined;
+      }
+      return parsed;
+    }
+    case "singleLineText":
+    case "multilineText":
+    case "richText":
+    case "email":
+    case "phone":
+    case "url": {
+      if (typeof value === "string") return value;
+      if (typeof value === "number") return value.toFixed(2);
+      return String(value);
+    }
+    default:
+      return value;
+  }
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Detects whether billing is composite (4-tier) or age-banded.
+ * @param {Object[]} planRecords - Plan records for a group.
+ * @returns {string} "Composite (4-Tier)" or "Age-Banded"
+ */
+function detectRatingStructure(planRecords) {
+  // Check if any records have age-specific fields (future enhancement)
+  // For now, we'll default to Composite (4-Tier) as that's the current focus
+  // Age-banded detection would require additional fields on Plan Data table
+
+  // Logic: If we have standard EE/ES/EC/EF tier structure with no age fields, it's composite
+  const hasStandardTiers = planRecords.some((rec) => {
+    const hasTierData = CONFIG.TIERS.some((tier) => {
+      const premium = rec.getCellValue(fld("PREMIUM", tier));
+      return premium != null;
+    });
+    return hasTierData;
+  });
+
+  // Future: Check for age-range fields or non-standard tier naming
+  // Example: rec.getCellValue("Age Range") != null
+
+  if (hasStandardTiers) {
+    return "Composite (4-Tier)";
+  }
+
+  // Default to composite if unclear
+  return "Composite (4-Tier)";
+}
+
+/****************************
+ * PHASE A – Gather & Normalise
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Loads all plan rows for the automation's group and normalizes tier data.
+ * @param {string} autoRecId - Intake automation record ID.
+ * @returns {Promise<Object[]>} Flattened tier rows with monthly amounts.
+ */
+async function phaseA(autoRecId) {
+  // 1. Get Group ID from Automation record
+  const tblAuto = base.getTable(CONFIG.FIELDS.AUTOMATIONS_TABLE);
+  const autoRec = await tblAuto.selectRecordAsync(autoRecId);
+  const grpLink = autoRec.getCellValue(CONFIG.FIELDS.LINK_TO_GROUP);
+  const groupId = grpLink && grpLink[0] && grpLink[0].id;
+  if (!groupId) throw new Error("Automation record missing Group link");
+
+  // 2. Pull all Plan rows for that Group (using lookup text field)
+  const tblPlan = base.getTable(CONFIG.FIELDS.PLAN_TABLE);
+  const strategyQueryFields = Array.from(
+    new Set(
+      Object.values(STRATEGY_FIELD_CANDIDATES)
+        .map((candidateList) => resolveFieldName(tblPlan, candidateList))
+        .filter(Boolean)
+    )
+  );
+  const queryFields = [
+    CONFIG.FIELDS.PLAN_ID,
+    CONFIG.FIELDS.PLAN_NAME_FORMULA,
+    CONFIG.FIELDS.BENEFIT,
+    CONFIG.FIELDS.GROUP_RECORD_ID,
+    CONFIG.FIELDS.BG_FREQ_LOOKUP,
+    CONFIG.FIELDS.DEDUCTION_FREQ,
+    ...CONFIG.TIERS.flatMap((t) => [
+      fld("PREMIUM", t),
+      fld("EE_BG", t),
+      fld("EE_MONTHLY", t),
+      fld("ER_MONTHLY", t),
+    ]),
+    ...strategyQueryFields,
+  ];
+  const q = await tblPlan.selectRecordsAsync({ fields: queryFields });
+  const planRecs = q.records.filter(
+    (r) => r.getCellValueAsString(CONFIG.FIELDS.GROUP_RECORD_ID) === groupId
+  );
+
+  // 3. Flatten to tier rows
+  const rows = planRecs.flatMap((rec) => {
+    const freq =
+      rec.getCellValue(CONFIG.FIELDS.BG_FREQ_LOOKUP) ||
+      rec.getCellValue(CONFIG.FIELDS.DEDUCTION_FREQ);
+    const mult = frequencyToMonthly(freq);
+    return CONFIG.TIERS.map((t) => ({
+      planId: rec.getCellValue(CONFIG.FIELDS.PLAN_ID),
+      benefitType: rec.getCellValueAsString(CONFIG.FIELDS.BENEFIT),
+      tier: t,
+      totalPrem: normalizePremium(
+        parseDollar(rec.getCellValue(fld("PREMIUM", t)))
+      ),
+      eeBg: parseDollar(rec.getCellValue(fld("EE_BG", t))),
+      eeMonthly: parseDollar(rec.getCellValue(fld("EE_MONTHLY", t))),
+      erMonthly: parseDollar(rec.getCellValue(fld("ER_MONTHLY", t))),
+      mult: mult,
+      _rec: rec,
+    }));
+  });
+
+  rows.forEach((r) => {
+    if (r.eeMonthly == null && r.eeBg != null && r.mult) {
+      r.eeMonthly = r.eeBg * r.mult;
+    }
+    if (r.totalPrem != null && r.eeMonthly != null && r.erMonthly == null) {
+      r.erMonthly = r.totalPrem - r.eeMonthly;
+    }
+    if (r.totalPrem != null && r.erMonthly != null && r.eeMonthly == null) {
+      r.eeMonthly = r.totalPrem - r.erMonthly;
+    }
+    if (r.eeMonthly != null && r.erMonthly != null && r.totalPrem == null) {
+      r.totalPrem = r.eeMonthly + r.erMonthly;
+    }
+  });
+
+  // Detect rating structure for this group
+  const ratingStructure = detectRatingStructure(planRecs);
+
+  console.log(
+    `Phase A ✅ Loaded ${rows.length} tier rows (${planRecs.length} plans)`
+  );
+  console.log(`Phase A ✅ Rating Structure: ${ratingStructure}`);
+
+  return { rows, ratingStructure, groupId };
+}
+
+/****************************
+ * PHASE B – Detect Contribution Strategies
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Derives contribution strategies (flat $, percentages, base/buy-up) per plan.
+ * @param {Object[]} rows - Tier rows emitted from Phase A.
+ * @returns {Object} Strategy metadata keyed by plan ID.
+ */
+function phaseB_detectStrategies(rows) {
+  const planStrategy = {};
+  const planIdx = {};
+  const planTotals = {};
+  const benefitPlans = {};
+
+  rows.forEach((r) => {
+    planIdx[r.planId] = planIdx[r.planId] || {
+      benefitType: r.benefitType,
+      tiers: {},
+    };
+    planIdx[r.planId].tiers[r.tier] = r;
+
+    if (r.totalPrem != null) {
+      planTotals[r.planId] = planTotals[r.planId] || {};
+      planTotals[r.planId][r.tier] = r.totalPrem;
+    }
+
+    const benefitKey = r.benefitType || "Unknown";
+    benefitPlans[benefitKey] = benefitPlans[benefitKey] || new Set();
+    benefitPlans[benefitKey].add(r.planId);
+  });
+
+  const flatMatches = {};
+  Object.entries(planIdx).forEach(([pid, p]) => {
+    const ers = CONFIG.TIERS.map((t) => {
+      const row = p.tiers[t];
+      return row && row.erMonthly != null ? row.erMonthly : null;
+    }).filter((v) => v != null);
+    const uniq = [...new Set(ers.map((v) => Math.round(v)))];
+    if (ers.length >= 2 && uniq.length === 1) {
+      const erVal = ers.find((v) => v != null);
+      planStrategy[pid] = {
+        ...(planStrategy[pid] || {}),
+        type: "Flat $",
+        flatDollar: erVal,
+      };
+      flatMatches[pid] = true;
+    }
+  });
+
+  const depResults = {};
+  Object.entries(benefitPlans).forEach(([benefit, planSet]) => {
+    const planIds = Array.from(planSet);
+    if (!planIds.length) return;
+
+    const benefitDep = {};
+
+    /**
+     * Author: Codex (Betafits LLM)
+     * Last Updated: 07 Nov 2025
+     * Computes dependent ER% based on available totals for a plan.
+     * @param {string} planId - Plan identifier.
+     * @param {string} depTier - Dependent tier label.
+     * @returns {number|null} Employer percentage or null if unavailable.
+     */
+    function computeDepPct(planId, depTier) {
+      const totals = planTotals[planId] || {};
+      const T_dep = totals[depTier];
+      const T_EE = totals["EE"];
+      if (!(T_dep != null && T_EE != null) || T_dep === T_EE) return null;
+
+      const tiers = planIdx[planId] ? planIdx[planId].tiers : {};
+      const depRow = tiers[depTier];
+      const eeRow = tiers["EE"];
+      const ER_dep =
+        depRow && depRow.erMonthly != null ? depRow.erMonthly : null;
+      const ER_EE = eeRow && eeRow.erMonthly != null ? eeRow.erMonthly : null;
+      const EE_dep =
+        depRow && depRow.eeMonthly != null ? depRow.eeMonthly : null;
+      const EE_EE = eeRow && eeRow.eeMonthly != null ? eeRow.eeMonthly : null;
+
+      if (ER_dep != null && ER_EE != null) {
+        return (ER_dep - ER_EE) / (T_dep - T_EE);
+      }
+      if (EE_dep != null && EE_EE != null) {
+        return 1 - (EE_dep - EE_EE) / (T_dep - T_EE);
+      }
+      return null;
+    }
+
+    planIds.forEach((pid) => {
+      const esDep = computeDepPct(pid, CONFIG.DEP_TIERS[0]);
+      const ecDep = computeDepPct(pid, CONFIG.DEP_TIERS[1]);
+      const efDep = computeDepPct(pid, CONFIG.DEP_TIERS[2]);
+
+      const pctValues = [esDep, ecDep, efDep].filter((v) => v != null);
+      const variance = pctValues.length
+        ? Math.max(
+          ...pctValues.map((v) =>
+            Math.abs(
+              v - pctValues.reduce((a, b) => a + b, 0) / pctValues.length
+            )
+          )
+        )
+        : null;
+
+      const eeTotals = planTotals[pid] || {};
+      const eeRow = planIdx[pid] && planIdx[pid].tiers["EE"];
+      let eePct = null;
+      if (eeRow && eeTotals["EE"] != null) {
+        if (eeRow.erMonthly != null) eePct = eeRow.erMonthly / eeTotals["EE"];
+        else if (eeRow.eeMonthly != null)
+          eePct = 1 - eeRow.eeMonthly / eeTotals["EE"];
+      }
+
+      const hasAllDependentTotals = CONFIG.DEP_TIERS.every(
+        (tier) => (planTotals[pid] || {})[tier] != null
+      );
+      const hasAllContrib = CONFIG.TIERS.every((tier) => {
+        const tr = planIdx[pid] && planIdx[pid].tiers[tier];
+        return tr && (tr.eeMonthly != null || tr.erMonthly != null);
+      });
+      const missingTotals = CONFIG.DEP_TIERS.filter(
+        (tier) => (planTotals[pid] || {})[tier] == null
+      );
+      const missingContrib = CONFIG.TIERS.filter((tier) => {
+        const tr = planIdx[pid] && planIdx[pid].tiers[tier];
+        return !tr || (tr.eeMonthly == null && tr.erMonthly == null);
+      });
+
+      // Relaxed: A plan matches if available dependent tiers are consistent
+      // We no longer require ALL dependent tiers to be present.
+      const availableDepCount = pctValues.length;
+      const consistentDep = availableDepCount > 0 &&
+        (variance === null || variance < 0.015); // Slightly relaxed variance
+
+      // Relaxed: hasFullData now means "Has enough data to form a strategy"
+      // i.e., valid EE% AND (valid Dep% OR no dependent tiers but we want to know EE%)
+      // Actually, if we have EE% we should capture it.
+      const hasSufficientData =
+        eePct != null &&
+        (availableDepCount === 0 || consistentDep);
+
+      benefitDep[pid] = {
+        benefitType: benefit,
+        esDep,
+        ecDep,
+        efDep,
+        depPctByTier: {
+          ES: esDep,
+          EC: ecDep,
+          EF: efDep,
+        },
+        eePct,
+        hasFullData: hasSufficientData, // Renamed concept, kept key for compatibility
+        allPlanMatch: consistentDep,
+        variance,
+        missingTotals,
+        missingContrib,
+        globalMatch: false,
+      };
+    });
+
+    const candidateIds = planIds.filter(
+      (pid) => benefitDep[pid] && benefitDep[pid].hasFullData
+    );
+    if (!candidateIds.length) {
+      Object.assign(depResults, benefitDep);
+      return;
+    }
+
+    const allCandidates =
+      candidateIds.length === planIds.length &&
+      candidateIds.every((pid) => benefitDep[pid].allPlanMatch);
+    if (allCandidates) {
+      candidateIds.forEach((pid) => {
+        benefitDep[pid].globalMatch = true;
+      });
+    } else {
+      let basePid = null;
+      const withTotals = candidateIds
+        .map((pid) => ({
+          pid,
+          totalEE:
+            (planTotals[pid] && planTotals[pid]["EE"]) != null
+              ? planTotals[pid]["EE"]
+              : null,
+        }))
+        .filter((entry) => entry.totalEE != null);
+
+      if (withTotals.length) {
+        basePid =
+          withTotals.reduce((best, current) => {
+            if (!best) return current;
+            return current.totalEE < best.totalEE ? current : best;
+          }, null)?.pid || null;
+      }
+      if (!basePid) basePid = candidateIds[0];
+
+      if (basePid) {
+        console.log("Phase B ▶ Base-plan candidates", {
+          benefit,
+          basePid,
+          candidateIds,
+          withTotals,
+        });
+        benefitDep[basePid].baseFlag = "Base";
+        candidateIds.forEach((pid) => {
+          if (pid === basePid) return;
+          benefitDep[pid].baseRef = basePid;
+        });
+        planIds.forEach((pid) => {
+          if (pid === basePid) return;
+          benefitDep[pid] = {
+            ...benefitDep[pid],
+            baseRef: basePid,
+            baseFlag: benefitDep[pid]?.baseFlag || "Buy-up",
+          };
+        });
+      }
+    }
+
+    Object.assign(depResults, benefitDep);
+  });
+
+  Object.entries(depResults).forEach(([pid, dep]) => {
+    if (!dep) return;
+    if (dep.baseRef && depResults[dep.baseRef]) {
+      const base = depResults[dep.baseRef];
+      if (base) {
+        dep.depPctByTier = dep.depPctByTier || {};
+        CONFIG.DEP_TIERS.forEach((tier) => {
+          if (
+            dep.depPctByTier[tier] == null &&
+            base.depPctByTier &&
+            base.depPctByTier[tier] != null
+          ) {
+            dep.depPctByTier[tier] = base.depPctByTier[tier];
+          }
+        });
+        if (dep.eePct == null && base.eePct != null) dep.eePct = base.eePct;
+      }
+    }
+  });
+
+  Object.entries(depResults).forEach(([pid, dep]) => {
+    if (!dep) return;
+    const depPctValues = Object.values(dep.depPctByTier || {}).filter(
+      (v) => v != null
+    );
+    const depPct = depPctValues.length
+      ? depPctValues.reduce((a, b) => a + b, 0) / depPctValues.length
+      : null;
+
+    const existing = planStrategy[pid] || {};
+    const baseMerge = {
+      ...existing,
+      benefitType: dep.benefitType,
+      depPct,
+      depPctByTier: dep.depPctByTier,
+      eePct: dep.eePct != null ? dep.eePct : existing.eePct,
+    };
+
+    if (existing.type === "Flat $") {
+      // NEW: If already Flat $, keep it Flat $ but merge the calculated percentages
+      planStrategy[pid] = { ...baseMerge, type: "Flat $" };
+    } else if (dep.globalMatch) {
+      planStrategy[pid] = { ...baseMerge, type: "Employer Percentage" };
+    } else if (dep.baseFlag === "Base") {
+      planStrategy[pid] = {
+        ...baseMerge,
+        type: "Employer Percentage",
+        baseFlag: "Base",
+      };
+    } else if (dep.baseRef) {
+      planStrategy[pid] = {
+        ...baseMerge,
+        type: "Employer Percentage",
+        baseRef: dep.baseRef,
+        baseFlag: dep.baseFlag || "Buy-up",
+      };
+    } else if (dep.isCandidate) {
+      planStrategy[pid] = { ...baseMerge, type: "Employer Percentage" };
+    }
+  });
+
+  // Classify remaining plans as Custom or Not Detected
+  Object.entries(planIdx).forEach(([pid, p]) => {
+    if (planStrategy[pid] && planStrategy[pid].type) {
+      // Already has a strategy (Flat $ or Employer Percentage)
+      return;
+    }
+
+    // Check if we have complete data for this plan
+    const tiers = CONFIG.TIERS;
+    const totals = planTotals[pid] || {};
+    const planData = p.tiers || {};
+
+    const hasAllTotals = tiers.every((tier) => totals[tier] != null);
+    const hasAllContributions = tiers.every((tier) => {
+      const tr = planData[tier];
+      return tr && (tr.eeMonthly != null || tr.erMonthly != null);
+    });
+
+    const hasFullData = hasAllTotals && hasAllContributions;
+
+    if (hasFullData) {
+      // We have all the data but no pattern matched -> Custom strategy
+      // NEW: Persist basic percentages if available, even if Custom
+      const depInfo = depResults[pid] || {};
+      planStrategy[pid] = {
+        type: "Custom",
+        benefitType: p.benefitType,
+        eePct: depInfo.eePct,
+        depPct: depInfo.depPctByTier ? // Use average if available from pre-calc
+          (Object.values(depInfo.depPctByTier).reduce((a, b) => a + b, 0) / Object.values(depInfo.depPctByTier).length)
+          : null,
+        depPctByTier: depInfo.depPctByTier
+      };
+      console.log(
+        `Phase B ▶ Plan ${pid} classified as Custom (full data, no pattern)`
+      );
+    } else {
+      // Insufficient data to determine strategy -> Not Detected
+      // NEW: Persist basic percentages if available, even if Not Detected
+      const depInfo = depResults[pid] || {};
+      const missingTotals = tiers.filter((tier) => totals[tier] == null);
+      const missingContribs = tiers.filter((tier) => {
+        const tr = planData[tier];
+        return !tr || (tr.eeMonthly == null && tr.erMonthly == null);
+      });
+
+      planStrategy[pid] = {
+        type: "Not Detected",
+        benefitType: p.benefitType,
+        missingTotals,
+        missingContribs,
+        eePct: depInfo.eePct, // Persist EE% if we found it
+        depPct: depInfo.esDep, // Use ES dep as rough proxy if average fails, or null. 
+        // Better: calculate average from available tiers yourself if needed, 
+        // but depInfo usually has it if consistent. 
+        // Let's use the explicit tiers if avail.
+        depPctByTier: depInfo.depPctByTier
+      };
+      console.log(
+        `Phase B ▶ Plan ${pid} classified as Not Detected (missing data)`,
+        { missingTotals, missingContribs }
+      );
+    }
+  });
+
+  const debugSnapshot = {};
+  Object.entries(depResults).forEach(([pid, dep]) => {
+    debugSnapshot[pid] = {
+      benefitType: dep?.benefitType,
+      eePct: dep?.eePct,
+      depPctByTier: dep?.depPctByTier,
+      hasFullData: dep?.hasFullData,
+      allPlanMatch: dep?.allPlanMatch,
+      baseFlag: dep?.baseFlag,
+      baseRef: dep?.baseRef,
+      globalMatch: dep?.globalMatch,
+      variance: dep?.variance,
+      missingTotals: dep?.missingTotals,
+      missingContrib: dep?.missingContrib,
+    };
+  });
+  console.log("Phase B ▶ Dep detection snapshot", debugSnapshot);
+  console.log("Phase B ✅ Strategies", planStrategy);
+  return planStrategy;
+}
+
+/****************************
+ * Tier‑ratio helpers (Phase C)
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Calculates dependent tier premium ratios per benefit type.
+ * @param {Object[]} rows - Tier rows containing totals.
+ * @returns {Object} Ratio lookup keyed by benefit and tier.
+ */
+function deriveTierRatios(rows) {
+  const byBenefit = {};
+  CONFIG.BENEFIT_TYPES.forEach((ben) => {
+    const slice = rows.filter((r) => r.benefitType === ben);
+    if (!slice.length) return;
+    const ratios = {};
+    CONFIG.DEP_TIERS.forEach((dep) => {
+      const values = slice
+        .filter((r) => r.tier === dep && r.totalPrem != null)
+        .map((depRow) => {
+          const eeRow = slice.find(
+            (x) =>
+              x.planId === depRow.planId &&
+              x.tier === "EE" &&
+              x.totalPrem != null
+          );
+          return eeRow ? depRow.totalPrem / eeRow.totalPrem : null;
+        })
+        .filter(Boolean);
+      if (values.length)
+        ratios[dep] = values.reduce((a, b) => a + b, 0) / values.length;
+    });
+    byBenefit[ben] = ratios;
+  });
+  return byBenefit;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Builds a graph of cross-tier ratios per benefit to aid inference.
+ * @param {Object[]} rows - Tier rows with premiums and benefits.
+ * @returns {Object} Ratio matrix keyed by benefit then tier adjacency.
+ */
+function deriveTierRatioMatrix(rows) {
+  const byBenefit = {};
+  rows.forEach((r) => {
+    const benefit = r.benefitType || "Unknown";
+    byBenefit[benefit] = byBenefit[benefit] || {};
+    byBenefit[benefit][r.planId] = byBenefit[benefit][r.planId] || {};
+    if (r.totalPrem != null) {
+      byBenefit[benefit][r.planId][r.tier] = r.totalPrem;
+    }
+  });
+
+  const matrix = {};
+  Object.entries(byBenefit).forEach(([benefit, plans]) => {
+    const direct = {};
+    Object.values(plans).forEach((planTotals) => {
+      CONFIG.TIERS.forEach((tierA) => {
+        const totalA = planTotals[tierA];
+        if (totalA == null) return;
+        CONFIG.TIERS.forEach((tierB) => {
+          if (tierA === tierB) return;
+          const totalB = planTotals[tierB];
+          if (totalB == null) return;
+          const ratio = totalA / totalB;
+          if (!isFinite(ratio) || ratio <= 0) return;
+          direct[tierA] = direct[tierA] || {};
+          direct[tierA][tierB] = direct[tierA][tierB] || [];
+          direct[tierA][tierB].push(ratio);
+        });
+      });
+    });
+
+    const averaged = {};
+    Object.entries(direct).forEach(([tierA, neighbors]) => {
+      averaged[tierA] = averaged[tierA] || {};
+      Object.entries(neighbors).forEach(([tierB, values]) => {
+        const valid = values.filter((v) => isFinite(v) && v > 0);
+        if (!valid.length) return;
+        const avg = valid.reduce((sum, v) => sum + v, 0) / valid.length;
+        averaged[tierA][tierB] = avg;
+      });
+    });
+
+    Object.entries(averaged).forEach(([tierA, neighbors]) => {
+      Object.entries(neighbors).forEach(([tierB, ratio]) => {
+        averaged[tierB] = averaged[tierB] || {};
+        if (averaged[tierB][tierA] == null && isFinite(ratio) && ratio > 0) {
+          averaged[tierB][tierA] = 1 / ratio;
+        }
+      });
+    });
+
+    const closure = {};
+    CONFIG.TIERS.forEach((start) => {
+      closure[start] = closure[start] || {};
+      if (!averaged[start]) {
+        closure[start][start] = 1;
+        return;
+      }
+      const queue = [{ tier: start, ratio: 1 }];
+      const seen = new Set([start]);
+      closure[start][start] = 1;
+      while (queue.length) {
+        const { tier, ratio } = queue.shift();
+        const neighbors = averaged[tier] || {};
+        Object.entries(neighbors).forEach(([next, edge]) => {
+          if (!isFinite(edge) || edge <= 0) return;
+          const combined = ratio * edge;
+          if (!isFinite(combined) || combined <= 0) return;
+          if (closure[start][next] == null) {
+            closure[start][next] = combined;
+          } else {
+            closure[start][next] = (closure[start][next] + combined) / 2;
+          }
+          if (!seen.has(next)) {
+            seen.add(next);
+            queue.push({ tier: next, ratio: combined });
+          }
+        });
+      }
+    });
+
+    matrix[benefit] = closure;
+  });
+  return matrix;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Fills dependent premiums using average EE-to-dependent ratios.
+ * @param {Object[]} rows - Tier rows needing totals.
+ * @param {Object} ratios - Benefit-level ratio lookup.
+ * @returns {boolean} True when any row is updated.
+ */
+function applyTierRatios(rows, ratios) {
+  let change = false;
+  rows.forEach((r) => {
+    if (r.totalPrem == null && r.tier !== "EE") {
+      const ratio = ratios[r.benefitType] && ratios[r.benefitType][r.tier];
+      if (ratio != null) {
+        const eeRow = rows.find(
+          (x) => x.planId === r.planId && x.tier === "EE" && x.totalPrem != null
+        );
+        if (eeRow) {
+          r.totalPrem = eeRow.totalPrem * ratio;
+          change = true;
+        }
+      }
+    }
+  });
+  return change;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Uses graph-derived ratios to fill missing tier totals per plan.
+ * @param {Object[]} rows - Tier rows with plan/tier linkage.
+ * @param {Object} ratioMatrix - Benefit-level ratio adjacency matrix.
+ * @returns {boolean} True when any totals are inferred.
+ */
+function applyTierRatioMatrix(rows, ratioMatrix) {
+  let change = false;
+  const planIndex = {};
+  rows.forEach((r) => {
+    planIndex[r.planId] = planIndex[r.planId] || {};
+    planIndex[r.planId][r.tier] = r;
+  });
+
+  rows.forEach((r) => {
+    if (r.totalPrem != null) return;
+    const benefit = r.benefitType || "Unknown";
+    const matrix = ratioMatrix[benefit];
+    if (!matrix) return;
+    const plan = planIndex[r.planId];
+    if (!plan) return;
+    for (const otherTier of CONFIG.TIERS) {
+      if (otherTier === r.tier) continue;
+      const otherRow = plan[otherTier];
+      if (!otherRow || otherRow.totalPrem == null) continue;
+      const direct = matrix[r.tier] && matrix[r.tier][otherTier];
+      if (direct != null && isFinite(direct) && direct > 0) {
+        const candidate = otherRow.totalPrem * direct;
+        if (isFinite(candidate)) {
+          r.totalPrem = candidate;
+          change = true;
+          break;
+        }
+      }
+      const inverse = matrix[otherTier] && matrix[otherTier][r.tier];
+      if (inverse != null && isFinite(inverse) && inverse > 0) {
+        const candidate = otherRow.totalPrem / inverse;
+        if (isFinite(candidate)) {
+          r.totalPrem = candidate;
+          change = true;
+          break;
+        }
+      }
+    }
+  });
+  return change;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Pre-pass that applies only ratio-based inference before strategy detection.
+ * @param {Object[]} rows - Tier rows.
+ */
+function preSolveWithRatios(rows) {
+  const ratios = deriveTierRatios(rows);
+  applyTierRatios(rows, ratios);
+  const matrix = deriveTierRatioMatrix(rows);
+  applyTierRatioMatrix(rows, matrix);
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 22 Dec 2025
+ * Applies cross-plan ratios to solve missing EE/ER contributions.
+ * If Plan1 has solved EE contribution and Plan2 has the same total premium ratio,
+ * we can derive Plan2's EE contribution proportionally.
+ * @param {Object[]} rows - Tier rows with plan/tier linkage.
+ * @returns {boolean} True when any contributions are inferred.
+ */
+function applyCrossPlanRatios(rows) {
+  let change = false;
+
+  // Group rows by benefit type
+  const byBenefit = {};
+  rows.forEach((r) => {
+    const ben = r.benefitType || "Unknown";
+    byBenefit[ben] = byBenefit[ben] || [];
+    byBenefit[ben].push(r);
+  });
+
+  Object.entries(byBenefit).forEach(([benefit, benefitRows]) => {
+    // Group rows by tier
+    CONFIG.TIERS.forEach((tier) => {
+      const tierRows = benefitRows.filter((r) => r.tier === tier);
+      if (tierRows.length < 2) return;
+
+      // Find rows with solved EE contributions and total premiums
+      const solvedRows = tierRows.filter(
+        (r) => r.totalPrem != null && r.eeMonthly != null
+      );
+      const unsolvedRows = tierRows.filter(
+        (r) => r.totalPrem != null && r.eeMonthly == null
+      );
+
+      if (solvedRows.length === 0 || unsolvedRows.length === 0) return;
+
+      // Use the first solved row as reference
+      const refRow = solvedRows[0];
+      const refRatio = refRow.eeMonthly / refRow.totalPrem; // EE% for reference plan
+
+      unsolvedRows.forEach((targetRow) => {
+        // Apply same EE percentage to target plan
+        // This assumes employers apply consistent percentage strategies across plans
+        const inferredEE = targetRow.totalPrem * refRatio;
+        if (isFinite(inferredEE) && inferredEE >= 0) {
+          targetRow.eeMonthly = inferredEE;
+          targetRow.erMonthly = targetRow.totalPrem - inferredEE;
+          change = true;
+          debugLog(
+            `Phase C ▶ Cross-plan ratio: ${targetRow.planId} ${tier} EE=${inferredEE.toFixed(2)} (from ${refRow.planId} ratio ${(refRatio * 100).toFixed(1)}%)`
+          );
+          console.log(
+            `Phase C ▶ Cross-plan ratio applied: ${targetRow.planId} ${tier} EE=${inferredEE.toFixed(2)}`
+          );
+        }
+      });
+
+      // Also try solving ER contributions for plans that have EE but not ER
+      const erUnsolvedRows = tierRows.filter(
+        (r) => r.totalPrem != null && r.erMonthly == null && r.eeMonthly != null
+      );
+      erUnsolvedRows.forEach((targetRow) => {
+        targetRow.erMonthly = targetRow.totalPrem - targetRow.eeMonthly;
+        if (isFinite(targetRow.erMonthly)) {
+          change = true;
+        }
+      });
+    });
+  });
+
+  return change;
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 22 Dec 2025
+ * Updates strategy objects with calculated EE%/Dep% from solved rows.
+ * This ensures plans solved via cross-plan ratios have percentages for write-back.
+ * @param {Object[]} rows - Solved tier rows.
+ * @param {Object} strategies - Strategy metadata keyed by plan ID.
+ */
+function updateStrategyPercentages(rows, strategies) {
+  // Group rows by planId
+  const byPlan = {};
+  rows.forEach((r) => {
+    byPlan[r.planId] = byPlan[r.planId] || {};
+    byPlan[r.planId][r.tier] = r;
+  });
+
+  Object.entries(byPlan).forEach(([planId, tiers]) => {
+    const strat = strategies[planId];
+    if (!strat) return;
+
+    // Calculate EE% from EE tier if not already set
+    const eeRow = tiers["EE"];
+    if (strat.eePct == null && eeRow && eeRow.totalPrem != null && eeRow.erMonthly != null) {
+      const eePct = eeRow.erMonthly / eeRow.totalPrem;
+      if (isFinite(eePct) && eePct >= 0 && eePct <= 1) {
+        strat.eePct = eePct;
+        console.log(`Phase C ▶ Updated EE% for ${planId}: ${(eePct * 100).toFixed(1)}%`);
+      }
+    }
+
+    // Calculate Dep% from dependent tiers if not already set
+    const depPcts = [];
+    CONFIG.DEP_TIERS.forEach((tier) => {
+      const depRow = tiers[tier];
+      if (!depRow || depRow.totalPrem == null || depRow.erMonthly == null) return;
+      if (!eeRow || eeRow.totalPrem == null) return;
+
+      const T_dep = depRow.totalPrem;
+      const T_EE = eeRow.totalPrem;
+      const ER_dep = depRow.erMonthly;
+      const ER_EE = eeRow.erMonthly != null ? eeRow.erMonthly : 0;
+
+      if (T_dep !== T_EE) {
+        const depPct = (ER_dep - ER_EE) / (T_dep - T_EE);
+        if (isFinite(depPct) && depPct >= 0 && depPct <= 1) {
+          depPcts.push(depPct);
+          // Update per-tier tracking
+          strat.depPctByTier = strat.depPctByTier || {};
+          if (strat.depPctByTier[tier] == null) {
+            strat.depPctByTier[tier] = depPct;
+          }
+        }
+      }
+    });
+
+    // Set average Dep% if not already set
+    if (strat.depPct == null && depPcts.length > 0) {
+      strat.depPct = depPcts.reduce((a, b) => a + b, 0) / depPcts.length;
+      console.log(`Phase C ▶ Updated Dep% for ${planId}: ${(strat.depPct * 100).toFixed(1)}%`);
+    }
+  });
+}
+
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Calculates extended premium ratios (Plan vs Plan and Enrollment Type vs Enrollment Type).
+ * @param {Object[]} rows - Solved tier rows.
+ * @returns {Object} Ratio data keyed by benefit type.
+ */
+function deriveExpandedRatios(rows) {
+  const result = {};
+
+  // Group by benefit
+  const byBenefit = {};
+  rows.forEach((r) => {
+    const ben = r.benefitType || "Unknown";
+    byBenefit[ben] = byBenefit[ben] || { plans: new Set(), rows: [] };
+    byBenefit[ben].plans.add(r.planId);
+    byBenefit[ben].rows.push(r);
+  });
+
+  Object.entries(byBenefit).forEach(([ben, data]) => {
+    const benefitRatios = {
+      planRatios: {},
+      tierRatios: {},
+    };
+
+    // 1. Plan Ratios (Plan 1: Plan 2, etc.)
+    // Need to sort plans to consistently identify Plan 1, 2, etc.
+    // Use Plan Name Formula for sorting (should be available in _rec)
+    const sortedPlanIds = Array.from(data.plans).sort((a, b) => {
+      const rowA = data.rows.find((r) => r.planId === a);
+      const rowB = data.rows.find((r) => r.planId === b);
+      const nameA = rowA?._rec?.getCellValue(CONFIG.FIELDS.PLAN_NAME_FORMULA) || "";
+      const nameB = rowB?._rec?.getCellValue(CONFIG.FIELDS.PLAN_NAME_FORMULA) || "";
+      return nameA.localeCompare(nameB);
+    });
+
+    console.log(`Phase E (Calc) ▶ Benefit ${ben}: Found ${sortedPlanIds.length} plan(s)`, sortedPlanIds);
+
+    if (sortedPlanIds.length > 1) {
+      // Helper: Get premium for a plan (using EE tier as baseline)
+      const getPlanPrem = (pid) => {
+        const r = data.rows.find(
+          (x) => x.planId === pid && x.tier === "EE" && x.totalPrem != null
+        );
+        return r ? r.totalPrem : null;
+      };
+
+      const pairs = [
+        { k: "P1_P2", i1: 0, i2: 1 },
+        { k: "P1_P3", i1: 0, i2: 2 },
+        { k: "P1_P4", i1: 0, i2: 3 },
+        { k: "P2_P3", i1: 1, i2: 2 },
+        { k: "P2_P4", i1: 1, i2: 3 },
+        { k: "P3_P4", i1: 2, i2: 3 },
+      ];
+
+      pairs.forEach(({ k, i1, i2 }) => {
+        if (sortedPlanIds.length > i2) {
+          const p1 = getPlanPrem(sortedPlanIds[i1]);
+          const p2 = getPlanPrem(sortedPlanIds[i2]);
+          if (p1 != null && p2 != null && p2 !== 0) {
+            benefitRatios.planRatios[k] = p1 / p2;
+          }
+        }
+      });
+    }
+
+    // 2. Enrollment Type Ratios (Tier vs Tier)
+    // Inverted to: Left / Right (e.g. ES / EE) -> Expect ~2.0
+    const tierPairs = [
+      { k: "ES_EE", t1: "ES", t2: "EE" },
+      { k: "EC_EE", t1: "EC", t2: "EE" },
+      { k: "EF_EE", t1: "EF", t2: "EE" },
+      { k: "EC_ES", t1: "EC", t2: "ES" },
+      { k: "EF_ES", t1: "EF", t2: "ES" },
+      { k: "EF_EC", t1: "EF", t2: "EC" },
+    ];
+
+    tierPairs.forEach(({ k, t1, t2 }) => {
+      const ratios = [];
+      sortedPlanIds.forEach((pid) => {
+        const r1 = data.rows.find(
+          (x) => x.planId === pid && x.tier === t1 && x.totalPrem != null
+        );
+        const r2 = data.rows.find(
+          (x) => x.planId === pid && x.tier === t2 && x.totalPrem != null
+        );
+        // Ratio = T1 / T2 (e.g. ES / EE)
+        if (r1 && r2 && r2.totalPrem !== 0) {
+          ratios.push(r1.totalPrem / r2.totalPrem);
+        }
+      });
+
+      if (ratios.length > 0) {
+        // Average the ratios across plans
+        const avg = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+        benefitRatios.tierRatios[k] = avg;
+      }
+    });
+
+    console.log(`Phase E (Calc) ▶ Benefit ${ben}: Calculated Ratios`, benefitRatios);
+    result[ben] = benefitRatios;
+  });
+
+  return result;
+}
+
+/****************************
+ * PHASE C – Solve Missing Premiums
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Applies strategies and ratio-based passes to solve premiums.
+ * @param {Object[]} rows - Tier rows with partial data.
+ * @param {Object} strategy - Strategy info keyed by plan ID.
+ * @returns {Object[]} Mutated rows with inferred premiums.
+ */
+function phaseC_solve(rows, strategy) {
+  const planIdx = {};
+  rows.forEach((r) => {
+    planIdx[r.planId] = planIdx[r.planId] || {
+      benefitType: r.benefitType,
+      tiers: {},
+    };
+    planIdx[r.planId].tiers[r.tier] = r;
+  });
+
+  let pass = 0,
+    changed;
+  do {
+    changed = false;
+
+    // ❶ Ratio inference FIRST (moved up)
+    const ratios = deriveTierRatios(rows);
+    if (applyTierRatios(rows, ratios)) changed = true;
+    const ratioMatrix = deriveTierRatioMatrix(rows);
+    if (applyTierRatioMatrix(rows, ratioMatrix)) changed = true;
+
+    // ❷ Strategy‑based fill SECOND
+    rows.forEach((r) => {
+      const s = strategy[r.planId];
+      if (!s || !s.type) return;
+
+      const pctForTier =
+        r.tier === "EE"
+          ? s.eePct
+          : s.depPctByTier && s.depPctByTier[r.tier] != null
+            ? s.depPctByTier[r.tier]
+            : s.depPct;
+
+      switch (s.type) {
+        case "Flat $": {
+          if (s.flatDollar == null) break;
+          if (r.erMonthly == null) {
+            r.erMonthly = s.flatDollar;
+            changed = true;
+          }
+          if (
+            r.totalPrem != null &&
+            r.eeMonthly == null &&
+            r.erMonthly != null
+          ) {
+            r.eeMonthly = r.totalPrem - r.erMonthly;
+            changed = true;
+          }
+          if (
+            r.eeMonthly != null &&
+            r.erMonthly != null &&
+            r.totalPrem == null
+          ) {
+            r.totalPrem = r.eeMonthly + r.erMonthly;
+            changed = true;
+          }
+          break;
+        }
+        case "Employer Percentage": {
+          if (pctForTier == null) break;
+          if (r.totalPrem != null && r.erMonthly == null) {
+            r.erMonthly = r.totalPrem * pctForTier;
+            changed = true;
+          }
+          if (r.erMonthly != null && r.totalPrem == null) {
+            r.totalPrem = r.erMonthly / pctForTier;
+            changed = true;
+          }
+          if (r.eeMonthly != null && r.totalPrem == null && pctForTier !== 1) {
+            r.totalPrem = r.eeMonthly / (1 - pctForTier);
+            r.erMonthly = r.totalPrem - r.eeMonthly;
+            changed = true;
+          }
+          if (
+            r.totalPrem != null &&
+            r.erMonthly != null &&
+            r.eeMonthly == null
+          ) {
+            r.eeMonthly = r.totalPrem - r.erMonthly;
+            changed = true;
+          }
+          break;
+        }
+        // Custom and Not Detected strategies cannot be auto-solved
+        case "Custom":
+        case "Not Detected":
+        default:
+          break;
+      }
+    });
+
+    // ❸ Cross-plan ratio inference (NEW)
+    // This allows solving EE/ER for plans that don't have a detected strategy
+    // by using the ratio from a solved plan within the same benefit type
+    if (applyCrossPlanRatios(rows)) changed = true;
+
+    rows.forEach((r) => {
+      if (r.totalPrem != null && r.eeMonthly != null && r.erMonthly == null) {
+        r.erMonthly = r.totalPrem - r.eeMonthly;
+        changed = true;
+      }
+      if (r.totalPrem != null && r.erMonthly != null && r.eeMonthly == null) {
+        r.eeMonthly = r.totalPrem - r.erMonthly;
+        changed = true;
+      }
+      if (r.eeMonthly != null && r.erMonthly != null && r.totalPrem == null) {
+        r.totalPrem = r.eeMonthly + r.erMonthly;
+        changed = true;
+      }
+    });
+
+    pass += 1;
+  } while (changed && pass < CONFIG.MAX_SOLVE_ITERATIONS);
+
+  if (pass >= CONFIG.MAX_SOLVE_ITERATIONS && changed) {
+    console.log(
+      `Phase C ⚠️ Reached maximum iterations (${CONFIG.MAX_SOLVE_ITERATIONS}) - some values may still be solvable`
+    );
+  }
+
+  console.log(`Phase C ✅ Passes: ${pass}`);
+  return rows;
+}
+
+/****************************
+ * PHASE D – Validate
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Verifies totals align with EE+ER and identifies unsolved rows with solvability assessment.
+ * @param {Object[]} rows - Tier rows after solving.
+ * @param {Object} strategy - Strategy metadata keyed by plan ID.
+ * @returns {Object} Validation summary with conflicts, unsolved, solvable, and notSolvable arrays.
+ */
+function phaseD_validate(rows, strategy) {
+  const conflicts = [],
+    unsolved = [],
+    solvable = [],
+    notSolvable = [];
+
+  rows.forEach((r) => {
+    const strat = strategy[r.planId];
+    const isSolved =
+      r.totalPrem != null && r.eeMonthly != null && r.erMonthly != null;
+
+    if (isSolved) {
+      // Phase 4: Additional validation - check for negative values
+      const hasNegative = r.totalPrem < 0 || r.eeMonthly < 0 || r.erMonthly < 0;
+      if (hasNegative) {
+        conflicts.push({
+          ...r,
+          reason: "Negative premium value detected",
+          delta: 0,
+        });
+        debugLog(`Negative premium detected for ${r.planId} tier ${r.tier}`, {
+          totalPrem: r.totalPrem,
+          eeMonthly: r.eeMonthly,
+          erMonthly: r.erMonthly,
+        });
+      }
+
+      // Check if solved values are consistent
+      if (
+        !nearlyEqual(r.totalPrem, r.eeMonthly + r.erMonthly, CONFIG.TOLERANCE)
+      ) {
+        conflicts.push({
+          ...r,
+          reason: "Total premium does not equal EE + ER contributions",
+          delta: Math.abs(r.totalPrem - (r.eeMonthly + r.erMonthly)),
+        });
+      }
+    } else {
+      // Not fully solved - assess solvability
+      unsolved.push(r);
+
+      if (!strat || !strat.type) {
+        notSolvable.push({
+          ...r,
+          reason: "No strategy detected",
+          category: "Not Detected",
+        });
+      } else if (strat.type === "Custom") {
+        notSolvable.push({
+          ...r,
+          reason: "Custom contribution strategy requires manual input",
+          category: "Custom",
+        });
+      } else if (strat.type === "Not Detected") {
+        notSolvable.push({
+          ...r,
+          reason: "Insufficient data to determine strategy",
+          category: "Not Detected",
+          missingTotals: strat.missingTotals || [],
+          missingContribs: strat.missingContribs || [],
+        });
+      } else if (
+        strat.type === "Flat $" ||
+        strat.type === "Employer Percentage"
+      ) {
+        // Strategy detected but premium still missing - potentially solvable with more data
+        const missingFields = [];
+        if (r.totalPrem == null) missingFields.push("Total Premium");
+        if (r.eeMonthly == null) missingFields.push("EE Monthly");
+        if (r.erMonthly == null) missingFields.push("ER Monthly");
+
+        solvable.push({
+          ...r,
+          reason: `Strategy detected (${strat.type
+            }) but missing: ${missingFields.join(", ")}`,
+          category: "Solvable with more data",
+          missingFields,
+        });
+      }
+    }
+  });
+
+  console.log(
+    `Phase D ✅ Conflicts: ${conflicts.length} | Unsolved: ${unsolved.length} | Solvable: ${solvable.length} | Not Solvable: ${notSolvable.length}`
+  );
+
+  if (conflicts.length > 0) {
+    console.log("Phase D ⚠️ Conflicts detected:", conflicts);
+  }
+  if (notSolvable.length > 0) {
+    const customCount = notSolvable.filter(
+      (r) => r.category === "Custom"
+    ).length;
+    const notDetectedCount = notSolvable.filter(
+      (r) => r.category === "Not Detected"
+    ).length;
+    console.log(
+      `Phase D ⚠️ Not Solvable: ${customCount} Custom, ${notDetectedCount} Not Detected`
+    );
+  }
+
+  return { rows, conflicts, unsolved, solvable, notSolvable };
+}
+
+/****************************
+ * PHASE E – Write‑back
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 07 Nov 2025
+ * Persists solved premiums, strategy metadata, and rating structure back to Airtable.
+ * @param {Object} valid - Output from Phase D containing row status.
+ * @param {Object} strat - Strategy dictionary keyed by plan ID.
+ * @param {string} ratingStructure - Rating structure (Composite or Age-Banded).
+ * @returns {Promise<void>} Resolves when Airtable updates finish.
+ */
+async function phaseE_write(valid, strat, ratingStructure) {
+  const tblPlan = base.getTable(CONFIG.FIELDS.PLAN_TABLE);
+  const patches = {};
+  const fieldByName = Object.fromEntries(
+    (tblPlan.fields || []).map((field) => [field.name, field])
+  );
+
+  const strategyFields = {
+    type: resolveWritableField(tblPlan, STRATEGY_FIELD_CANDIDATES.STRAT_TYPE),
+    flat: resolveWritableField(tblPlan, STRATEGY_FIELD_CANDIDATES.STRAT_FLAT),
+    eePct: resolveWritableField(
+      tblPlan,
+      STRATEGY_FIELD_CANDIDATES.STRAT_EE_PCT
+    ),
+    depPct: resolveWritableField(
+      tblPlan,
+      STRATEGY_FIELD_CANDIDATES.STRAT_DEP_PCT
+    ),
+    baseFlag: resolveWritableField(
+      tblPlan,
+      STRATEGY_FIELD_CANDIDATES.STRAT_BASE_FLAG
+    ),
+  };
+
+  // Resolve Ratio fields
+  const ratioFields = {};
+  // Plan Ratios
+  [
+    "RATIO_P1_P2",
+    "RATIO_P1_P3",
+    "RATIO_P1_P4",
+    "RATIO_P2_P3",
+    "RATIO_P2_P4",
+    "RATIO_P3_P4",
+  ].forEach((k) => {
+    ratioFields[k] = resolveWritableField(tblPlan, STRATEGY_FIELD_CANDIDATES[k]);
+  });
+  // Tier Ratios (Inverted keys)
+  [
+    "RATIO_ES_EE",
+    "RATIO_EC_EE",
+    "RATIO_EF_EE",
+    "RATIO_EC_ES",
+    "RATIO_EF_ES",
+    "RATIO_EF_EC",
+  ].forEach((k) => {
+    ratioFields[k] = resolveWritableField(tblPlan, STRATEGY_FIELD_CANDIDATES[k]);
+  });
+
+  const strategyFieldNames = Object.fromEntries(
+    Object.entries(strategyFields).map(([key, field]) => [
+      key,
+      field ? { id: field.id, name: field.name, type: field.type } : null,
+    ])
+  );
+  console.log("Phase E ▶ Strategy field targets", strategyFieldNames);
+
+  // Calculate expanded ratios (Plan vs Plan, Tier vs Tier)
+  const expandedRatios = deriveExpandedRatios(valid.rows);
+
+  /**
+   * Author: Codex (Betafits LLM)
+   * Last Updated: 07 Nov 2025
+   * Guards Airtable updates by ensuring fields exist and accept values.
+   * @param {Object} target - Object collecting outgoing field updates.
+   * @param {string} fieldName - Display name of the field to update.
+   * @param {*} value - Value intended for the field.
+   */
+  function assignIfWritable(target, fieldName, value) {
+    if (value == null) return;
+    const meta = fieldByName[fieldName];
+    if (!meta) {
+      console.log(`Phase E ⚠︎ Unknown field "${fieldName}"`);
+      return;
+    }
+    if (NON_WRITABLE_FIELD_TYPES.has(meta.type)) {
+      console.log(
+        `Phase E ⚠︎ Skipping unwritable field "${fieldName}" (${meta.type})`
+      );
+      return;
+    }
+    const normalized = prepareFieldValue(meta, value);
+    if (normalized === undefined) {
+      console.log(
+        `Phase E ⚠︎ Skipping field "${fieldName}" due to unsupported value`,
+        { value }
+      );
+      return;
+    }
+    const finalValue =
+      typeof normalized === "number" && normalized < 0 ? 0 : normalized;
+    console.log("Phase E ▶ Field write intent", {
+      fieldName,
+      fieldId: meta.id,
+      fieldType: meta.type,
+      originalValue: value,
+      normalizedValue: finalValue,
+    });
+    target[fieldName] = finalValue;
+  }
+
+  // 1. Premium fields
+  valid.rows.forEach((r) => {
+    const rec = r._rec,
+      id = rec.id;
+    patches[id] = patches[id] || { id, fields: {} };
+    const flds = patches[id].fields;
+    const premiumField = fld("PREMIUM", r.tier);
+    const existingPremium = rec.getCellValue(premiumField);
+    if (isMissingPremiumValue(existingPremium) && r.totalPrem != null) {
+      assignIfWritable(flds, premiumField, formatCurrency(r.totalPrem));
+    }
+    const eeField = fld("EE_MONTHLY", r.tier);
+    if (
+      isMissingPremiumValue(rec.getCellValue(eeField)) &&
+      r.eeMonthly != null
+    ) {
+      assignIfWritable(flds, eeField, formatCurrency(r.eeMonthly));
+    }
+    const erField = fld("ER_MONTHLY", r.tier);
+    if (
+      isMissingPremiumValue(rec.getCellValue(erField)) &&
+      r.erMonthly != null
+    ) {
+      assignIfWritable(flds, erField, formatCurrency(r.erMonthly));
+    }
+  });
+
+  // 2. Strategy fields (WRITTEN TO ALL PLANS)
+  // We iterate distinct plans
+  const uniquePlans = {};
+  valid.rows.forEach(r => { uniquePlans[r.planId] = r._rec; });
+
+  Object.values(uniquePlans).forEach(rec => {
+    const id = rec.id;
+    const pid = rec.getCellValue(CONFIG.FIELDS.PLAN_ID);
+    const s = strat[pid];
+    if (!s) return;
+
+    patches[id] = patches[id] || { id, fields: {} };
+    const f = patches[id].fields;
+    const typeField = strategyFields.type;
+
+    if (s.type && typeField) {
+      const label = STRATEGY_LABELS[s.type] || s.type;
+      if (label && rec.getCellValue(typeField.name) == null) {
+        assignIfWritable(f, typeField.name, label);
+      }
+    }
+    const flatField = strategyFields.flat;
+    if (
+      s.type === "Flat $" &&
+      s.flatDollar != null &&
+      flatField &&
+      rec.getCellValue(flatField.name) == null
+    ) {
+      assignIfWritable(f, flatField.name, s.flatDollar);
+    }
+    if (s.type && s.type !== "Flat $") {
+      const eeField = strategyFields.eePct;
+      if (
+        s.eePct != null &&
+        eeField &&
+        rec.getCellValue(eeField.name) == null
+      ) {
+        assignIfWritable(f, eeField.name, s.eePct);
+      }
+      const depField = strategyFields.depPct;
+      if (
+        s.depPct != null &&
+        depField &&
+        rec.getCellValue(depField.name) == null
+      ) {
+        assignIfWritable(f, depField.name, s.depPct);
+      }
+    }
+    // Also write EE%/Dep% for Flat $ strategies (informational - shows what % the flat amount represents)
+    // AND for Not Detected strategies if we calculated values via cross-plan ratios
+    if (s.type === "Flat $" || s.type === "Not Detected" || s.type === "Custom") {
+      const eeField = strategyFields.eePct;
+      if (
+        s.eePct != null &&
+        eeField &&
+        rec.getCellValue(eeField.name) == null
+      ) {
+        assignIfWritable(f, eeField.name, s.eePct);
+      }
+      const depField = strategyFields.depPct;
+      if (
+        s.depPct != null &&
+        depField &&
+        rec.getCellValue(depField.name) == null
+      ) {
+        assignIfWritable(f, depField.name, s.depPct);
+      }
+    }
+    const baseField = strategyFields.baseFlag;
+    if (s.baseFlag && baseField && rec.getCellValue(baseField.name) == null) {
+      const valueForField =
+        baseField.type === "checkbox" ? s.baseFlag === "Base" : s.baseFlag;
+      assignIfWritable(f, baseField.name, valueForField);
+    }
+  });
+
+
+  // 3. Ratios & Rating Structure (First Plan Per Benefit Only)
+  const firstPerBenefit = {};
+  valid.rows.forEach((r) => {
+    if (!firstPerBenefit[r.benefitType])
+      firstPerBenefit[r.benefitType] = r._rec;
+  });
+
+  Object.entries(firstPerBenefit).forEach(([ben, rec]) => {
+    const id = rec.id;
+    patches[id] = patches[id] || { id, fields: {} };
+    const f = patches[id].fields;
+
+    // Write rating structure to first plan per benefit (optional - only if field exists)
+    const ratingStructField = CONFIG.FIELDS.RATING_STRUCTURE;
+    const ratingStructFieldObj = fieldByName[ratingStructField];
+
+    if (
+      ratingStructure &&
+      ratingStructField &&
+      ratingStructFieldObj && // Only write if field exists
+      rec.getCellValue(ratingStructField) == null
+    ) {
+      assignIfWritable(f, ratingStructField, ratingStructure);
+      console.log(
+        `Phase E ▶ Writing Rating Structure "${ratingStructure}" to ${ben} plan`
+      );
+    }
+
+    // Write Ratios (Plan vs Plan, Tier vs Tier)
+    const benRatios = expandedRatios[ben];
+    if (benRatios) {
+      // Plan Ratios
+      Object.entries(benRatios.planRatios).forEach(([keySuffix, value]) => {
+        const fieldKey = `RATIO_${keySuffix}`;
+        const field = ratioFields[fieldKey];
+        if (field) {
+          if (rec.getCellValue(field.name) == null) {
+            assignIfWritable(f, field.name, value);
+          } else {
+            // Optional: log if skipping because exists?
+            // console.log(`Phase E ℹ️ Skipping ${field.name} (already has value)`);
+          }
+        } else {
+          console.log(`Phase E ⚠︎ Ratio field not found for ${keySuffix}`);
+        }
+      });
+      // Tier Ratios
+      Object.entries(benRatios.tierRatios).forEach(([keySuffix, value]) => {
+        const fieldKey = `RATIO_${keySuffix}`;
+        const field = ratioFields[fieldKey];
+        if (field) {
+          if (rec.getCellValue(field.name) == null) {
+            assignIfWritable(f, field.name, value);
+          }
+        } else {
+          console.log(`Phase E ⚠︎ Ratio field not found for ${keySuffix}`);
+        }
+      });
+    }
+  });
+
+  const updates = Object.values(patches).filter(
+    (u) => Object.keys(u.fields).length
+  );
+  updates.forEach((update) => {
+    console.log("Phase E ▶ Update preview", update.id, update.fields);
+  });
+  console.log(`Phase E ▶ ${updates.length} Airtable record(s) to update`);
+  for (const batch of chunk(updates, CONFIG.BATCH_SIZE)) {
+    await tblPlan.updateRecordsAsync(batch);
+  }
+  console.log("Phase E ✅ Write‑back complete");
+}
+
+/****************************
+ * PHASE F – Workflow Integration
+ *****************************/
+/**
+ * Author: Codex (Betafits LLM)
+ * Last Updated: 08 Dec 2025
+ * Updates automation record status and prepares workflow trigger data.
+ * @param {Object} validated - Output from Phase D with solvability info.
+ * @param {Object} strategies - Strategy metadata keyed by plan ID.
+ * @param {string} autoRecId - Automation record ID.
+ * @returns {Promise<Object>} Workflow output for manual completion.
+ */
+async function phaseF_workflow(validated, strategies, autoRecId) {
+  const tblAuto = base.getTable(CONFIG.FIELDS.AUTOMATIONS_TABLE);
+
+  // Determine overall status
+  let status = "Complete";
+  let notes = [];
+  const manualCompletionNeeded = {};
+
+  if (validated.notSolvable && validated.notSolvable.length > 0) {
+    status = "Needs Manual Completion";
+
+    // Group by benefit type
+    validated.notSolvable.forEach((r) => {
+      const benefit = r.benefitType || "Unknown";
+      manualCompletionNeeded[benefit] = manualCompletionNeeded[benefit] || {
+        custom: [],
+        notDetected: [],
+      };
+
+      if (r.category === "Custom") {
+        manualCompletionNeeded[benefit].custom.push({
+          tier: r.tier,
+          planId: r.planId,
+        });
+      } else if (r.category === "Not Detected") {
+        manualCompletionNeeded[benefit].notDetected.push({
+          tier: r.tier,
+          planId: r.planId,
+          missingTotals: r.missingTotals || [],
+          missingContribs: r.missingContribs || [],
+        });
+      }
+    });
+
+    // Build notes
+    Object.entries(manualCompletionNeeded).forEach(([benefit, data]) => {
+      if (data.custom.length > 0) {
+        notes.push(
+          `${benefit}: ${data.custom.length} tier(s) with Custom strategy - requires manual entry`
+        );
+      }
+      if (data.notDetected.length > 0) {
+        const missingData = data.notDetected
+          .map((item) => {
+            const missing = [
+              ...(item.missingTotals || []),
+              ...(item.missingContribs || []),
+            ];
+            return missing.length > 0
+              ? `${item.tier} (missing: ${missing.join(", ")})`
+              : item.tier;
+          })
+          .join(", ");
+        notes.push(
+          `${benefit}: ${data.notDetected.length} tier(s) - insufficient data (${missingData})`
+        );
+      }
+    });
+  } else if (validated.conflicts && validated.conflicts.length > 0) {
+    status = "Validation Errors";
+    notes.push(
+      `${validated.conflicts.length} tier(s) have validation conflicts (Total ≠ EE + ER)`
+    );
+  } else if (validated.solvable && validated.solvable.length > 0) {
+    status = "Partially Complete";
+    notes.push(
+      `${validated.solvable.length} tier(s) could be solved with additional invoice data`
+    );
+  }
+
+  // Update automation record
+  const statusField = CONFIG.FIELDS.WORKFLOW_STATUS;
+  const notesField = CONFIG.FIELDS.WORKFLOW_NOTES;
+  const updateData = {};
+
+  if (statusField) updateData[statusField] = status;
+  if (notesField) updateData[notesField] = notes.join("\n");
+
+  if (Object.keys(updateData).length > 0) {
+    try {
+      await tblAuto.updateRecordAsync(autoRecId, updateData);
+      console.log(`Phase F ✅ Automation status updated: ${status}`);
+    } catch (err) {
+      console.log(
+        `Phase F ⚠️ Could not update automation record (fields may not exist):`,
+        err.message
+      );
+    }
+  }
+
+  // Return workflow output for potential external integration
+  const workflowOutput = {
+    status,
+    notes: notes.join("\n"),
+    manualCompletionNeeded:
+      Object.keys(manualCompletionNeeded).length > 0
+        ? manualCompletionNeeded
+        : null,
+    statistics: {
+      totalTiers: validated.rows.length,
+      solved: validated.rows.length - validated.unsolved.length,
+      conflicts: validated.conflicts.length,
+      solvable: validated.solvable ? validated.solvable.length : 0,
+      notSolvable: validated.notSolvable ? validated.notSolvable.length : 0,
+    },
+  };
+
+  console.log("Phase F ✅ Workflow integration complete");
+  return workflowOutput;
+}
+
+/****************************
+ * EXECUTION WRAPPER
+ *****************************/
+(async () => {
+  try {
+    const { intakeAutomationID } = input.config();
+    const phaseAResult = await phaseA(intakeAutomationID);
+    const { rows: rowsA, ratingStructure, groupId } = phaseAResult;
+
+    // NEW: Ratio inference pre-pass to aid detection
+    preSolveWithRatios(rowsA);
+
+    const strategies = phaseB_detectStrategies(rowsA);
+    const solved = phaseC_solve(rowsA, strategies);
+
+    // NEW: Update strategy objects with calculated percentages from solved rows
+    // This ensures EE%/Dep% are available for write-back even for cross-plan solved plans
+    updateStrategyPercentages(solved, strategies);
+
+    const validated = phaseD_validate(solved, strategies);
+    await phaseE_write(validated, strategies, ratingStructure);
+
+    // Phase F: Workflow integration
+    const workflowOutput = await phaseF_workflow(
+      validated,
+      strategies,
+      intakeAutomationID
+    );
+
+    // Log workflow output for debugging
+    if (workflowOutput.manualCompletionNeeded) {
+      console.log("Pipeline ⚠️ Manual intervention required:");
+      Object.entries(workflowOutput.manualCompletionNeeded).forEach(
+        ([benefit, data]) => {
+          const messages = [];
+          if (data.custom.length > 0)
+            messages.push(`${data.custom.length} Custom strategy tier(s)`);
+          if (data.notDetected.length > 0)
+            messages.push(`${data.notDetected.length} Not Detected tier(s)`);
+          console.log(`  • ${benefit}: ${messages.join(", ")}`);
+        }
+      );
+    }
+
+    console.log("Pipeline ✅ All phases complete");
+    console.log("Pipeline ✅ Final Status:", workflowOutput.status);
+
+    // Return workflow output for potential use by calling automation
+    return workflowOutput;
+  } catch (err) {
+    console.error("Pipeline ❌ Error", err);
+    throw err;
+  }
+})();
